@@ -7,6 +7,7 @@ import {
   GoogleAuthProvider,
   indexedDBLocalPersistence,
   initializeAuth,
+  onAuthStateChanged,
   setPersistence,
   signInWithPopup,
   signOut as firebaseSignOut,
@@ -164,6 +165,35 @@ export async function signInWithGooglePopup(): Promise<{
       return { firebaseUser: credential.user, idToken };
     }
     throw err;
+  }
+}
+
+export async function getActiveFirebaseIdToken(timeoutMs = 1500): Promise<string | null> {
+  try {
+    if (auth.currentUser && auth.currentUser.emailVerified) {
+      return await auth.currentUser.getIdToken();
+    }
+    return await new Promise<string | null>((resolve) => {
+      const timer = setTimeout(() => {
+        unsub();
+        resolve(null);
+      }, timeoutMs);
+      const unsub = onAuthStateChanged(auth, async (fbUser) => {
+        clearTimeout(timer);
+        unsub();
+        if (fbUser && fbUser.emailVerified) {
+          try {
+            resolve(await fbUser.getIdToken());
+          } catch {
+            resolve(null);
+          }
+        } else {
+          resolve(null);
+        }
+      });
+    });
+  } catch {
+    return null;
   }
 }
 

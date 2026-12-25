@@ -18,14 +18,45 @@ const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 const SECRET_FILE = path.join(DATA_DIR, 'session-secret');
-function loadOrCreateSessionSecret(): string {
-  const fromEnv = process.env.SESSION_SECRET?.trim();
-  if (fromEnv) return fromEnv;
+function readDiskSessionSecret(): string | null {
   try {
     if (fs.existsSync(SECRET_FILE)) {
       const saved = fs.readFileSync(SECRET_FILE, 'utf8').trim();
       if (saved.length >= 32) return saved;
     }
+  } catch {
+    // Ignore disk read failure
+  }
+  return null;
+}
+
+function derivePersistentSessionSecret(): string {
+  const fromEnv = process.env.SESSION_SECRET?.trim();
+  if (fromEnv && fromEnv.length >= 16) return fromEnv;
+
+  // Prefer deterministic key derived from server-only runtime secrets so Cloud Run
+  // container restarts / scale-to-zero cycles never invalidate user session cookies.
+  const serverKeyMaterial = [
+    process.env.GEMINI_API_KEY?.trim() || '',
+    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || '',
+    process.env.BREVO_API_KEY?.trim() || '',
+    process.env.PAYSTACK_SECRET_KEY?.trim() || '',
+    process.env.FLUTTERWAVE_SECRET_KEY?.trim() || '',
+  ]
+    .filter(Boolean)
+    .join('|');
+
+  if (serverKeyMaterial) {
+    return crypto
+      .createHmac('sha256', serverKeyMaterial)
+      .update(`hash3-media-persistent-session:${process.env.FIREBASE_PROJECT_ID || 'hash3-media'}`)
+      .digest('hex');
+  }
+
+  const saved = readDiskSessionSecret();
+  if (saved) return saved;
+
+  try {
     const generated = crypto.randomBytes(32).toString('hex');
     fs.writeFileSync(SECRET_FILE, generated, { mode: 0o600 });
     return generated;
@@ -33,7 +64,11 @@ function loadOrCreateSessionSecret(): string {
     return crypto.randomBytes(32).toString('hex');
   }
 }
-const SESSION_SECRET = loadOrCreateSessionSecret();
+
+const SESSION_SECRET = derivePersistentSessionSecret();
+const LEGACY_DISK_SECRET = readDiskSessionSecret();
+const SESSION_TTL_MS = 365 * 24 * 60 * 60 * 1000; // 1 full year (well over 1 month)
+const SESSION_COOKIE_NAME = 'h3_session';
 const SUPER_ADMIN_EMAIL = 'kecoruzejeb66@gmail.com';
 const SUPER_ADMIN_PHONE = '08062410733';
 const BREVO_DAILY_CAP = 295;
@@ -663,31 +698,132 @@ function countRegularDeviceAccounts(deviceHash: string): number {
   return seenUserIds.size;
 }
 
-function signToken(userId: string): string {
-  // Keep user signed in persistently (10 years) until they explicitly click Logout
-  const payload = Buffer.from(
-    JSON.stringify({ uid: userId, iat: Date.now(), exp: Date.now() + 10 * 365 * 24 * 60 * 60 * 1000 })
-  ).toString('base64url');
+interface SessionTokenPayload {
+  uid: string;
+  em?: string | null;
+  ph?: string | null;
+  un?: string;
+  fn?: string;
+  ln?: string;
+  nm?: string;
+  av?: string;
+  rl?: 'user' | 'admin';
+  rc?: string;
+  vr?: number;
+  iat: number;
+  exp: number;
+}
+
+function signToken(userOrId: StoredUser | string): string {
+  const user =
+    typeof userOrId === 'string'
+      ? db.users.find((u) => u.id === userOrId)
+      : userOrId;
+  const uid = typeof userOrId === 'string' ? userOrId : userOrId.id;
+  // Keep user signed in persistently (1 year, refreshed on visit) until explicit Logout
+  const body: SessionTokenPayload = {
+    uid,
+    em: user?.email || null,
+    ph: user?.phone || null,
+    un: user?.username,
+    fn: user?.first_name,
+    ln: user?.last_name,
+    nm: user?.full_name,
+    av: user?.avatar_url && user.avatar_url.length <= 280 ? user.avatar_url : '',
+    rl: user?.role,
+    rc: user?.referral_code,
+    vr: user?.is_verified ? 1 : 0,
+    iat: Date.now(),
+    exp: Date.now() + SESSION_TTL_MS,
+  };
+  const payload = Buffer.from(JSON.stringify(body)).toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
 
-function verifyToken(token: string | undefined): string | null {
+function verifyTokenWithSecret(payload: string, sig: string, secret: string): boolean {
+  const expected = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function verifyTokenPayload(token: string | undefined): SessionTokenPayload | null {
   if (!token) return null;
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [payload, sig] = parts;
-  const expected = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
-  const a = Buffer.from(sig);
-  const b = Buffer.from(expected);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  const validPrimary = verifyTokenWithSecret(payload, sig, SESSION_SECRET);
+  const validLegacy =
+    !validPrimary &&
+    Boolean(LEGACY_DISK_SECRET && LEGACY_DISK_SECRET !== SESSION_SECRET) &&
+    verifyTokenWithSecret(payload, sig, LEGACY_DISK_SECRET!);
+  if (!validPrimary && !validLegacy) return null;
   try {
-    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-    if (!parsed?.uid || parsed.exp < Date.now()) return null;
-    return parsed.uid as string;
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as SessionTokenPayload;
+    if (!parsed?.uid || typeof parsed.exp !== 'number' || parsed.exp < Date.now()) return null;
+    return parsed;
   } catch {
     return null;
   }
+}
+
+function verifyToken(token: string | undefined): string | null {
+  return verifyTokenPayload(token)?.uid || null;
+}
+
+function parseCookies(req: express.Request): Record<string, string> {
+  const raw = req.headers.cookie;
+  const result: Record<string, string> = {};
+  if (!raw) return result;
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      result[key] = decodeURIComponent(val);
+    } catch {
+      result[key] = val;
+    }
+  }
+  return result;
+}
+
+function isHttpsRequest(req: express.Request): boolean {
+  const proto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  return req.secure || proto.includes('https');
+}
+
+function setSessionCookie(req: express.Request, res: express.Response, token: string) {
+  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+  const expires = new Date(Date.now() + SESSION_TTL_MS).toUTCString();
+  const https = isHttpsRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    `Max-Age=${maxAgeSec}`,
+    `Expires=${expires}`,
+    'HttpOnly',
+    https ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (https) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: express.Request, res: express.Response) {
+  const https = isHttpsRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'Max-Age=0',
+    'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+    'HttpOnly',
+    https ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (https) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
 }
 
 function sanitizeUrl(url?: string | null): string | null {
@@ -1191,6 +1327,34 @@ async function startServer() {
   syncSourcePostsToFeed();
   const app = express();
   app.use(express.json({ limit: '12mb' }));
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    const allowedExact = new Set([
+      'https://localhost',
+      'http://localhost',
+      'capacitor://localhost',
+      'ionic://localhost',
+      'https://hash3media.ai.studio',
+    ]);
+    const isAllowed =
+      !origin ||
+      allowedExact.has(origin) ||
+      /^https:\/\/[a-z0-9.-]+\.(ai\.studio|run\.app)$/i.test(origin) ||
+      /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin);
+    if (origin && isAllowed) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Vary', 'Origin');
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Range');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length');
+    if (req.method === 'OPTIONS') {
+      res.sendStatus(204);
+      return;
+    }
+    next();
+  });
 
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/ws' });
@@ -1344,10 +1508,66 @@ async function startServer() {
 
   function getAuthUser(req: express.Request): StoredUser | null {
     const header = req.headers.authorization || '';
-    if (!header.startsWith('Bearer ')) return null;
-    const uid = verifyToken(header.slice(7).trim());
-    if (!uid) return null;
-    return db.users.find((u) => u.id === uid) || null;
+    const bearer = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+    const cookieToken = parseCookies(req)[SESSION_COOKIE_NAME] || '';
+    const rawToken = bearer || cookieToken;
+    const payload = verifyTokenPayload(rawToken);
+    if (!payload) return null;
+
+    let user = db.users.find((u) => u.id === payload.uid) || null;
+    if (!user && payload.em) {
+      const lowerEmail = payload.em.toLowerCase();
+      user = db.users.find((u) => u.email?.toLowerCase() === lowerEmail) || null;
+    }
+    if (!user && payload.un) {
+      const lowerUser = payload.un.toLowerCase();
+      user = db.users.find((u) => u.username.toLowerCase() === lowerUser) || null;
+    }
+    if (!user && payload.un) {
+      // Rehydrate verified session user if Cloud Run recycled container storage
+      const isAdmin = isSuperAdminIdentity(payload.em || null, payload.ph || null);
+      const { salt, hash } = hashPassword(crypto.randomBytes(24).toString('hex'));
+      const now = new Date().toISOString();
+      user = {
+        id: payload.uid,
+        email: payload.em || null,
+        phone: payload.ph || null,
+        first_name: payload.fn || payload.nm?.split(/\s+/)[0] || payload.un,
+        last_name: payload.ln || '',
+        full_name: payload.nm || payload.un,
+        gender: 'other',
+        username: payload.un,
+        avatar_url: payload.av || '',
+        bio: '',
+        role: isAdmin ? 'admin' : 'user',
+        email_verified: true,
+        password_salt: salt,
+        password_hash: hash,
+        referral_code: payload.rc || generateReferralCode(payload.un),
+        referred_by: null,
+        followers_count: 0,
+        following_count: 0,
+        is_verified: isAdmin || Boolean(payload.vr),
+        verification_status: isAdmin || Boolean(payload.vr) ? 'verified' : 'unverified',
+        verification_paid_at: isAdmin || Boolean(payload.vr) ? now : null,
+        professional_mode: false,
+        monetization_mode: null,
+        is_blocked: false,
+        vpn_minutes_used: 0,
+        restricted_until: null,
+        last_device_hash: 'restored',
+        share_wifi_enabled: true,
+        share_wifi_enabled_since: now,
+        share_wifi_last_disabled_at: null,
+        wifi_shared_mb: 0,
+        monetization_balance_usd: 0,
+        lifetime_earnings_usd: 0,
+        created_at: now,
+      };
+      db.users.push(user);
+      saveDb();
+    }
+    return user;
   }
 
   function requireAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
@@ -1785,7 +2005,9 @@ async function startServer() {
 
     saveDb();
     notifyAdminMilestoneIfReached();
-    res.status(201).json({ token: signToken(user.id), user: publicProfile(user) });
+    const token = signToken(user);
+    setSessionCookie(req, res, token);
+    res.status(201).json({ token, user: publicProfile(user) });
   });
 
   // ---- AUTH: GOOGLE SIGN-IN (VERIFIED FIREBASE ID TOKEN) ----
@@ -1818,7 +2040,9 @@ async function startServer() {
           existingUser.avatar_url = decoded.picture;
         }
         saveDb();
-        return res.json({ token: signToken(existingUser.id), user: publicProfile(existingUser), is_new: false });
+        const token = signToken(existingUser);
+        setSessionCookie(req, res, token);
+        return res.json({ token, user: publicProfile(existingUser), is_new: false });
       }
 
       const deviceHash = getDeviceHash(req, deviceId);
@@ -1901,7 +2125,9 @@ async function startServer() {
       }
       saveDb();
       notifyAdminMilestoneIfReached();
-      return res.status(201).json({ token: signToken(user.id), user: publicProfile(user), is_new: true });
+      const token = signToken(user);
+      setSessionCookie(req, res, token);
+      return res.status(201).json({ token, user: publicProfile(user), is_new: true });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Google sign-in verification failed.';
       return res.status(401).json({ error: msg });
@@ -1932,13 +2158,23 @@ async function startServer() {
     }
     user.role = isSuperAdminIdentity(user.email, user.phone) ? 'admin' : 'user';
     saveDb();
-    res.json({ token: signToken(user.id), user: publicProfile(user) });
+    const token = signToken(user);
+    setSessionCookie(req, res, token);
+    res.json({ token, user: publicProfile(user) });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
   });
 
   app.get('/api/auth/me', requireAuth, (req, res) => {
     const user = (req as express.Request & { authUser: StoredUser }).authUser;
     const isAdmin = user.role === 'admin' && isSuperAdminIdentity(user.email, user.phone);
+    const refreshedToken = signToken(user);
+    setSessionCookie(req, res, refreshedToken);
     res.json({
+      token: refreshedToken,
       user: publicProfile(user),
       total_users: isAdmin ? db.users.length : 0,
       proxy_threshold: db.admin_settings.proxy_threshold,

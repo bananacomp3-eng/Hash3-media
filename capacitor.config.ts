@@ -5,7 +5,7 @@ const config: CapacitorConfig = {
   appName: 'Hash3 Media',
   webDir: 'dist',
   server: {
-    url: 'https://hash3media.ai.studio',
+    hostname: 'localhost',
     androidScheme: 'https',
     cleartext: false,
     allowNavigation: [

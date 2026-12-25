@@ -25,11 +25,13 @@ import {
   apiFetch,
   createRealtimeSocket,
   getAuthToken,
+  isExplicitlyLoggedOut,
   readCachedUser,
   saveCachedUser,
   setAuthToken,
+  setExplicitLoggedOut,
 } from './lib/api';
-import { signOutFirebase, testConnection } from './lib/firebase';
+import { getActiveFirebaseIdToken, signOutFirebase, testConnection } from './lib/firebase';
 import { syncPostToFirestore } from './lib/firestoreSync';
 import { getApkDownloadUrl, isSeededTestUsername, isSuperAdminIdentity } from './lib/platform';
 import type {
@@ -110,12 +112,14 @@ const MAIN_TABS: Array<{ id: FeedTab; label: string; icon: typeof Home }> = [
 ];
 
 export default function App() {
-  const [token, setToken] = useState<string | null>(() => getAuthToken());
+  const [token, setToken] = useState<string | null>(() =>
+    isExplicitlyLoggedOut() ? null : getAuthToken()
+  );
   const [user, setUser] = useState<Profile | null>(() =>
-    getAuthToken() ? readCachedUser<Profile>() : null
+    !isExplicitlyLoggedOut() && getAuthToken() ? readCachedUser<Profile>() : null
   );
   const [restoringSession, setRestoringSession] = useState<boolean>(
-    () => Boolean(getAuthToken()) && !readCachedUser<Profile>()
+    () => !isExplicitlyLoggedOut() && !readCachedUser<Profile>()
   );
   const [savedAccounts, setSavedAccounts] = useState<SavedAccountHint[]>(() => readSavedAccounts());
   const [authModalOpen, setAuthModalOpen] = useState(false);
@@ -263,55 +267,86 @@ export default function App() {
     return () => document.removeEventListener('mousedown', handleOutside);
   }, [menuOpen]);
 
-  // Auto-restore persistent login session on startup (stays logged in until explicit Logout)
+  // Auto-restore persistent login session on startup via HTTP cookie, client cookie,
+  // localStorage, or silent Firebase Auth session (stays logged in for 1 year until Logout)
   useEffect(() => {
-    const storedToken = getAuthToken();
-    if (!storedToken) {
+    if (isExplicitlyLoggedOut()) {
       setRestoringSession(false);
       return;
     }
-    apiFetch<{
-      user: Profile;
-      total_users: number;
-      proxy_threshold: number;
-      site_config?: SiteConfig;
-      payment_availability?: PaymentAvailability;
-    }>('/api/auth/me')
-      .then((res) => {
-        setUser(res.user);
-        saveCachedUser(res.user);
-        setToken(storedToken);
+
+    let cancelled = false;
+    const applySession = (restoredUser: Profile, restoredToken: string) => {
+      if (cancelled) return;
+      setExplicitLoggedOut(false);
+      setAuthToken(restoredToken);
+      saveCachedUser(restoredUser);
+      setToken(restoredToken);
+      setUser(restoredUser);
+      const hint: SavedAccountHint = {
+        id: restoredUser.id,
+        identifier: restoredUser.email || restoredUser.phone || restoredUser.username,
+        full_name: restoredUser.full_name,
+        username: restoredUser.username,
+        role: restoredUser.role,
+        avatar_url: restoredUser.avatar_url,
+      };
+      setSavedAccounts((prev) => {
+        const next = trimSavedAccounts([hint, ...prev.filter((a) => a.id !== restoredUser.id)]);
+        writeSavedAccounts(next);
+        return next;
+      });
+    };
+
+    (async () => {
+      try {
+        const res = await apiFetch<{
+          token?: string;
+          user: Profile;
+          total_users: number;
+          proxy_threshold: number;
+          site_config?: SiteConfig;
+          payment_availability?: PaymentAvailability;
+        }>('/api/auth/me');
+        if (cancelled) return;
+        const activeToken = res.token || getAuthToken() || '';
+        applySession(res.user, activeToken);
         setTotalUsers(res.total_users);
         setProxyThreshold(res.proxy_threshold);
         if (res.site_config) setSiteConfig(res.site_config);
         if (res.payment_availability) setPaymentAvailability(res.payment_availability);
-        const hint: SavedAccountHint = {
-          id: res.user.id,
-          identifier: res.user.email || res.user.phone || res.user.username,
-          full_name: res.user.full_name,
-          username: res.user.username,
-          role: res.user.role,
-          avatar_url: res.user.avatar_url,
-        };
-        setSavedAccounts((prev) => {
-          const next = trimSavedAccounts([hint, ...prev.filter((a) => a.id !== res.user.id)]);
-          writeSavedAccounts(next);
-          return next;
-        });
-      })
-      .catch((err) => {
-        // ONLY log out if server explicitly rejects token (401/403).
-        // Keep session alive across temporary network drops, cold starts, or offline launches.
+      } catch (err) {
+        if (cancelled) return;
         if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-          setAuthToken(null);
-          saveCachedUser(null);
-          setToken(null);
-          setUser(null);
+          // Try silent Firebase Auth Google recovery before treating session as logged out
+          const fbIdToken = await getActiveFirebaseIdToken(1600);
+          if (fbIdToken && !cancelled) {
+            try {
+              const gRes = await apiFetch<{ token: string; user: Profile }>('/api/auth/google', {
+                method: 'POST',
+                body: JSON.stringify({ id_token: fbIdToken }),
+              });
+              applySession(gRes.user, gRes.token);
+              return;
+            } catch {
+              // Fall through to clearing rejected session below
+            }
+          }
+          if (!cancelled) {
+            setAuthToken(null);
+            saveCachedUser(null);
+            setToken(null);
+            setUser(null);
+          }
         }
-      })
-      .finally(() => {
-        setRestoringSession(false);
-      });
+      } finally {
+        if (!cancelled) setRestoringSession(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const loadAuthenticatedData = useCallback(
@@ -497,6 +532,7 @@ export default function App() {
   }, [token, notify]);
 
   function handleAuthenticated(profile: Profile, newToken: string) {
+    setExplicitLoggedOut(false);
     setUser(profile);
     saveCachedUser(profile);
     setToken(newToken);
@@ -520,6 +556,8 @@ export default function App() {
   }
 
   function handleLogout() {
+    setExplicitLoggedOut(true);
+    apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
     signOutFirebase().catch(() => {});
     setAuthToken(null);
     saveCachedUser(null);
